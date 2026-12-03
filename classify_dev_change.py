@@ -7,9 +7,10 @@ build_cell_dev_change.py added to the cell scalars.
 
 Settings match the 300 m BCE run in results/hurdle_clf_mlp_300m_bce (MLP, BCE, no
 pos_weight, natural batch rate, 20 epochs, final epoch scored, blocked 5 fold
-split, seed 0), so the only thing that moves is the two added scalars. That run
-is read back as the reference and checked cell for cell against this run's
-validation folds.
+split, seed 0). That run is read back as the reference and checked cell for cell
+against this run's validation folds. It was trained with log1p(n_wetland), and
+n_wetland is now z scored raw, so two things move against it: the added change
+scalars and the n_wetland transform.
 
 Two logistic regressions ride along per fold, one on the original 3 scalars and
 one on all 5, to show what the new features carry on their own with no
@@ -39,7 +40,7 @@ from population_stats import load_population_stats
 
 CELL_DIR = Path("data/cells_2019_2024_300m")
 POPULATION_STATS_PATH = "data/population_stats_2019_2024.json"
-RESULTS_DIR = Path("results/mlp_new_features")
+RESULTS_DIR = Path("results/mlp_new_features_n_wetland")
 REFERENCE_DIR = Path("results/hurdle_clf_mlp_300m_bce")
 DEV_CHANGE_TAG = "dev_change_2017_2019"
 
@@ -69,7 +70,7 @@ CLASS_LABELS = ("no conversion", "any conversion")
 SCALAR_SOURCES = (
     ("log1p_dist_mean", "dist_mean"),
     ("log1p_dist_min", "dist_min"),
-    ("log1p_n_wetland", "n_wetland"),
+    ("n_wetland", "n_wetland"),
     ("log1p_dev_change_cell_pct", f"{DEV_CHANGE_TAG}_cell_pct"),
     ("log1p_dev_change_ring1km_pct", f"{DEV_CHANGE_TAG}_ring1km_pct"),
 )
@@ -95,9 +96,12 @@ class DevChangeCellDataModule(datasets.CellDataModule):
             return
         super().setup(stage)
         c = self.cells
-        # Change percents get log1p too: 94% of cells are exactly 0 and the rest run
-        # out to 99, so on the raw scale a handful of cleared parcels set the std.
-        raw = np.log1p(np.stack([c[k] for _, k in SCALAR_SOURCES], axis=1).astype(np.float64))
+        # The name says the transform: log1p_ scalars get log1p before the z score,
+        # the rest (n_wetland) are z scored raw, same as datasets.CellDataModule.
+        # Change percents get log1p because 94% of cells are exactly 0 and the rest
+        # run out to 99, so on the raw scale a handful of cleared parcels set the std.
+        raw = np.stack([np.log1p(c[k]) if name.startswith("log1p_") else c[k]
+                        for name, k in SCALAR_SOURCES], axis=1).astype(np.float64)
         mu = raw[self.train_idx].mean(axis=0)
         sd = raw[self.train_idx].std(axis=0)
         sd[sd == 0] = 1.0

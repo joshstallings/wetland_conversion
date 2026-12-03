@@ -336,7 +336,7 @@ class ArrayDataModule(pl.LightningDataModule):
 
 
 CELL_DIR = "data/cells_2019_2024_300m"
-CELL_SCALARS = ("log1p_dist_mean", "log1p_dist_min", "log1p_n_wetland")
+CELL_SCALARS = ("log1p_dist_mean", "log1p_dist_min", "n_wetland")
 
 
 def load_cells(cell_dir=CELL_DIR):
@@ -480,15 +480,15 @@ class CellDataModule(pl.LightningDataModule):
         if self.train_idx.size == 0 or self.val_idx.size == 0:
             raise AssertionError(f"fold {self.fold_idx} has an empty train or val split")
 
-        # All three go through log1p before the z score. The distances run 30 m to
+        # The distances go through log1p before the z score. They run 30 m to
         # 110 km, but conversion all but stops past 1.5 km (0.01% of 300 m cells
         # with any conversion), so on raw meters the long tail sets the std and the
         # 30 to 1,500 m range that carries the signal lands in a sliver near the
-        # bottom. n_wetland runs 1 to 100 at 300 m and 1 to 1,089 at 990 m, and its
-        # effect on the target is roughly logarithmic (figure 3 in
-        # notebooks/cell_analysis.ipynb). Stats from the train cells only, same rule
-        # as dist_norm_stats.
-        raw = np.log1p(np.stack([c["dist_mean"], c["dist_min"], c["n_wetland"]], axis=1).astype(np.float64))
+        # bottom. n_wetland is z scored on its raw count. It's bounded (1 to 100 at
+        # 300 m, 1 to 1,089 at 990 m) with no long tail to tame. Stats from the
+        # train cells only, same rule as dist_norm_stats.
+        raw = np.stack([np.log1p(c["dist_mean"]), np.log1p(c["dist_min"]), c["n_wetland"]],
+                       axis=1).astype(np.float64)
         mu = raw[self.train_idx].mean(axis=0)
         sd = raw[self.train_idx].std(axis=0)
         sd[sd == 0] = 1.0
@@ -552,147 +552,164 @@ class CellDataModule(pl.LightningDataModule):
         return self._loader(SequentialIndexSampler(self.train_idx, self.val_batch_size))
 
 
-BAG_MODES = ("pixels", "cell_mean")
-
-
-def load_bags(cell_dir, cell_manifest, load_emb=True):
+def load_cell_pixels(cell_dir, cell_manifest):
     """
-    The build_bags.py index plus the pixel features it points at, reordered once
-    into cell order. Returns a dict of ptr (n_cells + 1,), log_dist (n_rows,)
-    float32 log1p meters, and emb (n_rows, 192) float16 or None.
+    Every wetland pixel of the source arrays, grouped by the cell it falls in, for
+    models.CellVisionTransformerClassifier. Returns a dict of
 
-    Reordering costs one 22.8 GB resident copy of emb but turns every bag into one
-    contiguous slice. Gathering through pix_idx from the original order would
-    instead hit about 10 short runs per cell, one per pixel row the cell spans.
-    Each block's slice of pix_idx only permutes that block's own rows, so the copy
-    goes one block read at a time.
+        emb      (n_rows, 192) float16, the source emb.npy fully resident, in
+                 source row order
+        pix_idx  (n_rows,) int64, source rows in cell order: cell k's pixels are
+                 pix_idx[ptr[k]:ptr[k + 1]]
+        pos      (n_rows,) int32, in cell order, each pixel's slot in its cell's
+                 image, row * cell_size_px + col from the cell's top left corner
+        log_dist (n_rows,) float32, in cell order, log1p meters to 2019 developed
+        ptr      (n_cells + 1,) int64 offsets from n_wetland
+        img_px   cell_size_px, the image edge in pixels
 
-    load_emb False skips the copy, for the cell_mean control, which never reads
-    pixel embeddings.
+    The pixel to cell mapping is rebuilt here with the same build_cells.py grid
+    functions that made the cells rather than read from a saved index, then
+    checked against the cell artifact: per cell pixel counts against n_wetland
+    and every pixel inside its cell's footprint from cell_rowcol. A mismatch
+    means the cells and arrays on disk are out of step, and it fails here instead
+    of scattering pixels into the wrong image.
+
+    emb is read whole into RAM, 22.8 GB at 2019 to 2024, so a batch gathers its
+    pixels with one fancy index instead of page faulting through a memmap.
     """
+    import build_cells
+
     cell_dir = Path(cell_dir)
-    with open(cell_dir / "bags_manifest.json") as fh:
-        bag_manifest = json.load(fh)
-    if bag_manifest["cells_built_utc"] != cell_manifest["built_utc"]:
-        raise AssertionError(
-            f"{cell_dir}/pix_idx.npy was built against cells from {bag_manifest['cells_built_utc']}, "
-            f"the cells on disk are from {cell_manifest['built_utc']}. Rerun build_bags.py."
-        )
-
     array_dir = Path(cell_manifest["source_array_dir"])
     with open(array_dir / "manifest.json") as fh:
         src = json.load(fh)
-    pix_idx = np.load(cell_dir / "pix_idx.npy")
+    if src["built_utc"] != cell_manifest["source_manifest"]["built_utc"]:
+        raise AssertionError(
+            f"{cell_dir} was built from arrays dated {cell_manifest['source_manifest']['built_utc']}, "
+            f"{array_dir} on disk is dated {src['built_utc']}. Rerun build_cells.py."
+        )
+
+    t0 = time.time()
+    n = cell_manifest["cell_size_px"]
+    rowcol = np.load(array_dir / "rowcol.npy")
+    block_code = np.load(array_dir / "block_code.npy")
+    xy = np.load(array_dir / "xy.npy")
+    brow, bcol = build_cells.block_grid(src)
+    x_off, y_off = build_cells.pixel_grid_affine(xy, rowcol)
+    col0, col1, row0, row1, _ = build_cells.block_pixel_ranges(xy, block_code, brow, bcol, x_off, y_off)
+    del xy, block_code
+    ncx = -(-(col1 - col0) // n)
+
+    cell_rowcol = np.load(cell_dir / "cell_rowcol.npy").astype(np.int64)
     n_wetland = np.load(cell_dir / "n_wetland.npy")
     ptr = np.concatenate([[0], np.cumsum(n_wetland, dtype=np.int64)])
+    n_rows = int(ptr[-1])
+    if n_rows != src["total_rows"]:
+        raise AssertionError("cell n_wetland does not add up to the source row count")
 
-    # log1p for the same reason the cell scalars get it: the signal sits in the
-    # 30 to 1,500 m range and the raw tail out to 110 km would set the std.
-    dist = np.load(array_dir / "dist.npy")
-    log_dist = np.log1p(dist[pix_idx]).astype(np.float32)
-    del dist
+    pix_idx = np.empty(n_rows, dtype=np.int64)
+    pos = np.empty(n_rows, dtype=np.int32)
+    starts, counts = array_io.block_spans(src)
+    cell_off = 0
+    for code, (s, c) in enumerate(zip(starts, counts)):
+        rc = rowcol[s:s + c]
+        # Same key and same sort as build_cells.py, so cells come out in the order
+        # it wrote them.
+        key = build_cells.cell_keys(rc, code, n, col0, row0, ncx)
+        order = np.argsort(key, kind="stable")
+        cnt = np.unique(key[order], return_counts=True)[1]
+        m = cnt.size
+        if ptr[cell_off] != s or not np.array_equal(cnt, n_wetland[cell_off:cell_off + m]):
+            raise AssertionError(f"block {code}: pixel counts per cell do not match n_wetland")
+        cell_of = np.repeat(np.arange(cell_off, cell_off + m), cnt)
+        r = rc[order, 0].astype(np.int64) - cell_rowcol[cell_of, 0]
+        cc = rc[order, 1].astype(np.int64) - cell_rowcol[cell_of, 1]
+        if r.min() < 0 or r.max() >= n or cc.min() < 0 or cc.max() >= n:
+            raise AssertionError(f"block {code}: pixels fall outside their cell's footprint")
+        pix_idx[s:s + c] = s + order
+        pos[s:s + c] = r * n + cc
+        cell_off += m
+    if cell_off != n_wetland.size:
+        raise AssertionError(f"mapped {cell_off:,} cells, the artifact has {n_wetland.size:,}")
+    del rowcol
+    print(f"pixel to cell index: {n_rows:,} pixels in {cell_off:,} cells, {time.time() - t0:.0f}s")
 
-    emb = None
-    if load_emb:
-        t0 = time.time()
-        src_emb = np.load(array_dir / "emb.npy", mmap_mode="r")
-        emb = np.empty(src_emb.shape, dtype=src_emb.dtype)
-        starts, counts = np.asarray(src["block_spans"], dtype=np.int64).T
-        for code, (s, c) in enumerate(zip(starts, counts)):
-            emb[s:s + c] = np.asarray(src_emb[s:s + c])[pix_idx[s:s + c] - s]
-            if code % 400 == 0:
-                print(f"  reordering emb into cell order, block {code:>5}/{len(starts)}  {time.time() - t0:.0f}s")
-        print(f"emb in cell order: {emb.nbytes / 1e9:.1f} GB in {time.time() - t0:.0f}s")
+    # log1p for the same reason the cell scalars get it: the signal is in the 30
+    # to 1,500 m range and the raw tail out to 110 km would set the std.
+    log_dist = np.log1p(np.load(array_dir / "dist.npy")[pix_idx]).astype(np.float32)
 
-    return {"ptr": ptr, "log_dist": log_dist, "emb": emb, "manifest": bag_manifest}
+    t0 = time.time()
+    emb = np.load(array_dir / "emb.npy")
+    print(f"emb resident: {emb.nbytes / 1e9:.1f} GB in {time.time() - t0:.0f}s")
+    return {"emb": emb, "pix_idx": pix_idx, "pos": pos, "log_dist": log_dist, "ptr": ptr,
+            "img_px": n}
 
 
-class BagDataset:
+class CellImageDataset:
     """
-    Cells as bags of their wetland pixels, a batch of cell indices at a time.
+    Cells as images of their 30 m pixels, a batch of cell indices at a time.
 
-    Returns packed pixels rather than a padded tensor: emb (N, 192), dist (N,),
-    bag_id (N,) giving each pixel's cell as a position in the batch, pos (N,) its
-    slot within that cell, then scalars (B, 3), target (B,), n_wetland (B,) as in
-    CellDataset. Packed because the pixel encoder has BatchNorm, and padding rows
-    would leak into its batch statistics. The model pads after encoding.
-
-    cell_mean mode is the control for the averaging question. Each cell becomes a
-    bag of one pseudo pixel, its emb_mean and the mean of its pixels' dist
-    feature, so the model and training are identical and only the information
-    differs.
+    Returns packed pixels, not a dense image: emb (N, 192) float16, dist (N,)
+    float32, slot (N,) int64, then scalars (B, 3), target (B,), n_wetland (B,) as
+    in CellDataset. slot is b * img_px**2 + pos, the pixel's place in a flat
+    (B * img_px**2) image buffer, so the model fills the image with one scatter on
+    device. Packed because a 300 m cell holds a median of 44 wetland pixels out of
+    100 positions, so most of a dense image would be zeros shipped to the GPU.
     """
 
-    def __init__(self, cells, bags, scalars, dist_feat, mode="pixels"):
-        if mode not in BAG_MODES:
-            raise ValueError(f"mode {mode} is not one of {BAG_MODES}")
-        if mode == "pixels" and bags["emb"] is None:
-            raise ValueError("pixels mode needs bags loaded with load_emb=True")
-        self.mode = mode
-        self.ptr = bags["ptr"]
-        self.emb = bags["emb"]
+    def __init__(self, cells, pixels, scalars, dist_feat):
+        self.emb = pixels["emb"]
+        self.pix_idx = pixels["pix_idx"]
+        self.pos = pixels["pos"]
+        self.ptr = pixels["ptr"]
+        self.n_px = pixels["img_px"] ** 2
         self.dist_feat = dist_feat
-        self.emb_mean = cells["emb_mean"]
+        self.scalars = scalars
         self.target = cells["target"]
         self.n_wetland = cells["n_wetland"]
-        self.scalars = scalars
-        if mode == "cell_mean":
-            self.cell_dist_feat = (np.add.reduceat(dist_feat, self.ptr[:-1], dtype=np.float64)
-                                   / self.n_wetland).astype(np.float32)
 
     def __len__(self):
         return self.target.shape[0]
 
     def __getitem__(self, idx):
         idx = np.asarray(idx, dtype=np.int64)
-        b = idx.size
-        if self.mode == "cell_mean":
-            emb = self.emb_mean[idx]
-            dist = self.cell_dist_feat[idx]
-            bag_id = np.arange(b, dtype=np.int64)
-            pos = np.zeros(b, dtype=np.int64)
-        else:
-            lengths = self.n_wetland[idx].astype(np.int64)
-            first = np.cumsum(lengths) - lengths
-            pos = np.arange(lengths.sum(), dtype=np.int64) - np.repeat(first, lengths)
-            rows = np.repeat(self.ptr[idx], lengths) + pos
-            emb = self.emb[rows]
-            dist = self.dist_feat[rows]
-            bag_id = np.repeat(np.arange(b, dtype=np.int64), lengths)
-        return (torch.from_numpy(emb), torch.from_numpy(dist), torch.from_numpy(bag_id),
-                torch.from_numpy(pos), torch.from_numpy(self.scalars[idx]),
+        lengths = self.n_wetland[idx].astype(np.int64)
+        first = np.cumsum(lengths) - lengths
+        rows = np.repeat(self.ptr[idx], lengths) + np.arange(lengths.sum()) - np.repeat(first, lengths)
+        slot = np.repeat(np.arange(idx.size, dtype=np.int64), lengths) * self.n_px + self.pos[rows]
+        return (torch.from_numpy(self.emb[self.pix_idx[rows]]), torch.from_numpy(self.dist_feat[rows]),
+                torch.from_numpy(slot), torch.from_numpy(self.scalars[idx]),
                 torch.from_numpy(self.target[idx]), torch.from_numpy(self.n_wetland[idx]))
 
 
-class BagDataModule(CellDataModule):
+class CellImageDataModule(CellDataModule):
     """
-    CellDataModule with cells served as bags. Folds, min_wetland_train, the cell
-    scalars and the samplers all come from the parent unchanged, so val cells and
-    their order match the mean and std classifier exactly and their val_preds
-    join on cell_idx.
+    CellDataModule with cells served as pixel images. Folds, min_wetland_train,
+    the cell scalars and the samplers all come from the parent unchanged, so val
+    cells and their order match the mean and std classifier exactly and the two
+    runs' val_preds join on cell_idx.
 
     The per pixel dist feature is log1p meters z scored over the pixels of this
     fold's train cells only, same rule as everywhere else.
     """
 
-    def __init__(self, cells, manifest, bags, fold_code, fold_idx, bag_mode="pixels", **kwargs):
+    def __init__(self, cells, manifest, pixels, fold_code, fold_idx, **kwargs):
         super().__init__(cells, manifest, fold_code, fold_idx, **kwargs)
-        self.bags = bags
-        self.bag_mode = bag_mode
+        self.pixels = pixels
 
     def setup(self, stage=None):
-        if isinstance(getattr(self, "ds", None), BagDataset):
+        if isinstance(getattr(self, "ds", None), CellImageDataset):
             return
         super().setup(stage)
 
         in_train = np.zeros(self.cells["n_wetland"].size, dtype=bool)
         in_train[self.train_idx] = True
         pix_train = np.repeat(in_train, self.cells["n_wetland"])
-        log_dist = self.bags["log_dist"]
+        log_dist = self.pixels["log_dist"]
         mu = float(np.mean(log_dist, where=pix_train, dtype=np.float64))
         sd = float(np.std(log_dist, where=pix_train, dtype=np.float64)) or 1.0
         self.dist_mean, self.dist_std = np.float32(mu), np.float32(sd)
         dist_feat = ((log_dist - self.dist_mean) / self.dist_std).astype(np.float32)
 
         # The parent's CellDataset already holds the z scored cell scalars.
-        self.ds = BagDataset(self.cells, self.bags, self.ds.scalars, dist_feat, mode=self.bag_mode)
+        self.ds = CellImageDataset(self.cells, self.pixels, self.ds.scalars, dist_feat)

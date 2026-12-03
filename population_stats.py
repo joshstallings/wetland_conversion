@@ -12,9 +12,10 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from label_utils import binarize_label
+from label_utils import CONTEXT_LABEL, binarize_label
 
 SOURCE_PARQUET_PATH = "data/alphaearth_wetland_joined_2019_2020"
 POPULATION_STATS_PATH = "data/population_stats_2019_2020.json"
@@ -30,33 +31,47 @@ EXPECTED_TOTALS = {
     # same counts.
     "2022_2024": (65_245, 58_931_894),
 }
+# alphaearth_all_joined_2019_2024 also ends in 2019_2024 and is held to the same
+# totals on purpose: its context rows are counted apart, so what is left has to
+# be the wetland population exactly.
 
 
 def compute_population_stats(source_parquet_path):
     """
-    Returns a dict with total_rows, total_positive, total_negative, and
-    block_row_counts (dict block_id (str, e.g. "b0239_0323") -> row count,
-    what folds.assign_folds needs for its greedy balancer).
+    Returns a dict with total_rows, total_positive, total_negative,
+    total_context, and block_row_counts (dict block_id (str, e.g. "b0239_0323")
+    -> row count, what folds.assign_folds needs for its greedy balancer).
+
+    total_context counts label 3 rows, the pixels that were not wetland in the
+    base year. They are neither positive nor negative, so total_negative leaves
+    them out. block_row_counts counts every row, context included, since that is
+    what build_arrays checks the block spans against.
     """
     dataset = ds.dataset(source_parquet_path, format="parquet")
     table = dataset.to_table(columns=["label", "block_id"])
 
     raw_label = table.column("label").to_numpy(zero_copy_only=False)
-    block_id = table.column("block_id").to_numpy(zero_copy_only=False)
 
     y = binarize_label(raw_label)
     total_rows = len(raw_label)
     total_positive = int(np.sum(y == 1))
-    total_negative = total_rows - total_positive
+    total_context = int(np.sum(raw_label == CONTEXT_LABEL))
+    total_negative = total_rows - total_positive - total_context
 
-    unique_blocks, counts = np.unique(block_id, return_counts=True)
-    block_row_counts = {str(b): int(c) for b, c in zip(unique_blocks, counts)}
+    # value_counts in arrow rather than np.unique on the strings: at 156M rows the
+    # object array alone is several GB and the sort takes minutes.
+    vc = pc.value_counts(table.column("block_id").combine_chunks())
+    block_row_counts = dict(sorted(
+        (str(b), int(c))
+        for b, c in zip(vc.field("values").to_pylist(), vc.field("counts").to_pylist())
+    ))
 
     return {
         "source_parquet_path": str(source_parquet_path),
         "total_rows": total_rows,
         "total_positive": total_positive,
         "total_negative": total_negative,
+        "total_context": total_context,
         "block_row_counts": block_row_counts,
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -91,6 +106,7 @@ def main():
     print(f"total rows: {stats['total_rows']:,}")
     print(f"total positive (label==1, converted to developed): {stats['total_positive']:,}")
     print(f"total negative (label==0 or 2): {stats['total_negative']:,}")
+    print(f"total context (label==3, not wetland in the base year): {stats['total_context']:,}")
     print(f"unique blocks: {len(stats['block_row_counts']):,}")
 
     horizon = next((h for h in EXPECTED_TOTALS if args.source.endswith(h)), None)

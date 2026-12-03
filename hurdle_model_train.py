@@ -24,7 +24,7 @@ OLS on the three cell scalars as baselines.
 them at log(1%) = 0 on a full 100 pixel cell, a hard floor, and n_wetland caps
 the target at 100 n_wetland / footprint_px. On share their target is just
 -log(n_wetland). Either way cell size carries a lot of it, so the OLS on
-log1p(n_wetland) and distance is what shows whether the embeddings add anything
+n_wetland and log1p distance is what shows whether the embeddings add anything
 past cell size and distance. The two targets correlate at only r = 0.55 on
 converting cells, so their errors are not on the same scale.
 

@@ -465,17 +465,16 @@ def get_cell_predictions(model, dataloader):
     return torch.cat(preds).numpy(), torch.cat(targets).numpy(), torch.cat(n_wets).numpy()
 
 
-def get_bag_predictions(model, dataloader):
-    """get_cell_predictions for models.CellAttentionMILClassifier, over the 7
-    tuple packed batches datasets.BagDataModule yields. Same returns."""
+def get_image_predictions(model, dataloader):
+    """get_cell_predictions for models.CellVisionTransformerClassifier, over the 6
+    tuple packed pixel batches datasets.CellImageDataModule yields. Same returns."""
     model.eval()
     device = next(model.parameters()).device
     preds, targets, n_wets = [], [], []
     with torch.no_grad():
-        for emb, dist, bag_id, pos, scalars, y, n_wetland in dataloader:
-            pred = model(emb.to(device), dist.to(device), bag_id.to(device), pos.to(device),
-                         scalars.to(device))
-            preds.append(pred.cpu())
+        for emb, dist, slot, scalars, y, n_wetland in dataloader:
+            pred = model(emb.to(device), dist.to(device), slot.to(device), scalars.to(device))
+            preds.append(pred.float().cpu())
             targets.append(y)
             n_wets.append(n_wetland)
     return torch.cat(preds).numpy(), torch.cat(targets).numpy(), torch.cat(n_wets).numpy()

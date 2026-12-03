@@ -32,7 +32,7 @@ trainer as a filter or a sample weight.
 Distance to 2019 developed comes through as dist_mean and dist_min, the mean and
 min over the same wetland pixels, in raw meters like the source. Not in
 feature_columns since it is a scalar the trainer transforms on its own (log1p and
-a train fold z score in datasets.py). dist_min is the cell's closest wetland pixel
+a train fold z score in datasets.py, while n_wetland gets the z score only). dist_min is the cell's closest wetland pixel
 to existing development.
 
 area_converted is the percent of the cell's footprint that was 2019 wetland and is

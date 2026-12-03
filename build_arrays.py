@@ -33,6 +33,20 @@ checks them against data/population_stats.json, which came from an independent
 scan of the parquet.
 
 These arrays are a derived cache. The parquet stays the source of truth.
+
+--with-context is for the all pixel source, alphaearth_all_joined_2019_2024,
+where pixels that were not wetland in 2019 carry raw label 3:
+
+    python build_arrays.py --source /mnt/disks/data/alphaearth_all_joined_2019_2024 \
+        --out-dir /mnt/disks/data/arrays/2019_2024_all \
+        --population-stats data/population_stats_all_2019_2024.json --with-context
+
+label.npy then holds 0 and 1 for wetland rows and 3 for context rows, not a
+binary 0 for them. Those rows are only there as spatial context, and a 3 makes
+any loader or loss that assumes a binary label fail loudly instead of quietly
+training on 97M extra negatives. lc_2019.npy is written too, the NLCD class of
+every row in 2019, since a context pixel is not much use if the model cannot
+tell what it is.
 """
 
 import argparse
@@ -55,7 +69,7 @@ from features import (
     emb_cols,
     feature_cols,
 )
-from label_utils import binarize_label
+from label_utils import CONTEXT_LABEL, binarize_label
 from population_stats import POPULATION_STATS_PATH, load_population_stats
 
 SOURCE_PARQUET_PATH = "data/alphaearth_wetland_joined_2019_2024"
@@ -122,7 +136,7 @@ def scan_metadata(source_parquet_path):
     return files, np.asarray(num_rows, dtype=np.int64), offsets, file_meta
 
 
-def open_arrays(out_dir, n_rows, n_emb, mode, write_label_raw=True):
+def open_arrays(out_dir, n_rows, n_emb, mode, write_label_raw=True, context=False):
     """
     Steps 1 and 5's other half. open_memmap rather than np.memmap so the files get
     a real .npy header and np.load(path, mmap_mode="r") recovers shape and dtype
@@ -142,6 +156,8 @@ def open_arrays(out_dir, n_rows, n_emb, mode, write_label_raw=True):
     }
     if write_label_raw:
         spec["label_raw"] = (np.uint8, (n_rows,))
+    if context:
+        spec["lc_2019"] = (np.uint8, (n_rows,))
 
     arrays = {}
     for name, (dtype, shape) in spec.items():
@@ -194,19 +210,31 @@ def _block_codes(table, code_of_block, seen_blocks, file_idx):
     return row_codes, perm
 
 
-def convert(files, offsets, out_dir, emb, write_label_raw=True, dist_col=DIST_COL):
+def target_label(raw_label, context=False):
+    """label.npy's values: label == 1 as 0/1, and with context, label 3 kept as 3."""
+    label = binarize_label(raw_label).astype(np.uint8)
+    if context:
+        label[np.asarray(raw_label) == CONTEXT_LABEL] = CONTEXT_LABEL
+    return label
+
+
+def convert(files, offsets, out_dir, emb, write_label_raw=True, dist_col=DIST_COL, context=False):
     """
     Step 2. One file at a time, written sequentially at its global offset.
 
     Returns (arrays, stats, block_ids_in_write_order).
     """
     n_total = int(offsets[-1])
-    arrays = open_arrays(out_dir, n_total, len(emb), mode="w+", write_label_raw=write_label_raw)
+    arrays = open_arrays(out_dir, n_total, len(emb), mode="w+",
+                         write_label_raw=write_label_raw, context=context)
 
     columns = emb + [dist_col, LABEL_COL, BLOCK_COL] + XY_COLS + ROWCOL_COLS
+    if context:
+        columns.append("lc_2019")
+    n_classes = CONTEXT_LABEL + 1 if context else 3
 
     code_of_block, seen_blocks = {}, {}
-    raw_class_counts = np.zeros(3, dtype=np.int64)
+    raw_class_counts = np.zeros(n_classes, dtype=np.int64)
     n_nonfinite_emb = 0
     n_nonfinite_dist = 0
     nonfinite_rows = []
@@ -242,10 +270,12 @@ def convert(files, offsets, out_dir, emb, write_label_raw=True, dist_col=DIST_CO
         # Counts before binarizing. Once 2 is folded into 0 the artifact can no
         # longer tell you how many rows were label 2, so the manifest is the only
         # place that fact survives.
-        counts = np.bincount(raw_label, minlength=3)
-        if len(counts) != 3:
+        if raw_label.min() < 0:
+            raise AssertionError(f"{Path(f).name}: negative label {int(raw_label.min())}")
+        counts = np.bincount(raw_label, minlength=n_classes)
+        if len(counts) != n_classes:
             raise AssertionError(
-                f"{Path(f).name}: label column has values outside {{0, 1, 2}} "
+                f"{Path(f).name}: label column has values outside 0 to {n_classes - 1} "
                 f"(saw up to {int(raw_label.max())})"
             )
         raw_class_counts += counts
@@ -255,7 +285,7 @@ def convert(files, offsets, out_dir, emb, write_label_raw=True, dist_col=DIST_CO
         # opposite of the target), and summing the raw column as a positive count
         # makes every label 2 row contribute 2, which is where an earlier pass got
         # 612,414 positives at 1.03% instead of 165,908 at 0.28%. Check 1 catches both.
-        label = binarize_label(raw_label).astype(np.uint8)
+        label = target_label(raw_label, context)
 
         # Do not silently drop rows that are not finite the way the old per batch
         # normalization pass did. Record the global indices instead so training can
@@ -285,6 +315,8 @@ def convert(files, offsets, out_dir, emb, write_label_raw=True, dist_col=DIST_CO
         )
         if write_label_raw:
             arrays["label_raw"][off:off + n] = raw_label.astype(np.uint8)
+        if context:
+            arrays["lc_2019"][off:off + n] = table.column("lc_2019").to_numpy(zero_copy_only=False)[perm]
 
         # Flush per file so a crash halfway leaves a diagnosable partial artifact.
         for a in arrays.values():
@@ -330,11 +362,36 @@ def block_spans(block_code, n_blocks):
 
 
 def write_manifest(out_dir, source_parquet_path, files, file_meta, arrays, stats,
-                   block_ids, starts, counts, write_label_raw, emb, dist_col=DIST_COL):
+                   block_ids, starts, counts, write_label_raw, emb, dist_col=DIST_COL,
+                   context=False):
     """
     Everything needed to know what these bytes are, since the .npy files carry
     nothing but shape and dtype.
     """
+    source_classes = {
+        "0": "remained wetland",
+        "1": "converted to developed",
+        "2": "converted to other, not developed",
+    }
+    if context:
+        source_classes[str(CONTEXT_LABEL)] = "not wetland in the base year, context only"
+        stored_rule = (
+            "label == 1 as 1, label 0 and 2 as 0, label 3 kept as 3. Rows with label 3 "
+            "are spatial context: never a training row, never in a metric."
+        )
+        stored_dtype = "uint8, 0/1 on wetland rows, 3 on context rows"
+        note = (
+            "label.npy is not binary on purpose. Mask label == 3 out before any loss or "
+            "metric. lc_2019.npy holds each row's 2019 NLCD class."
+        )
+    else:
+        stored_rule = "label == 1, so 0 and 2 are both written as 0"
+        stored_dtype = "uint8, binary 0/1"
+        note = (
+            "label.npy is already binary. Nothing downstream should call "
+            "label_utils.binarize_label on it again."
+        )
+
     manifest = {
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_commit": git_commit(),
@@ -356,19 +413,13 @@ def write_manifest(out_dir, source_parquet_path, files, file_meta, arrays, stats
         },
         "label_semantics": {
             "source_column": LABEL_COL,
-            "source_classes": {
-                "0": "remained wetland",
-                "1": "converted to developed",
-                "2": "converted to other, not developed",
-            },
-            "stored_rule": "label == 1, so 0 and 2 are both written as 0",
-            "stored_dtype": "uint8, binary 0/1",
+            "source_classes": source_classes,
+            "stored_rule": stored_rule,
+            "stored_dtype": stored_dtype,
             "raw_class_counts": stats["raw_class_counts"],
             "label_raw_written": bool(write_label_raw),
-            "note": (
-                "label.npy is already binary. Nothing downstream should call "
-                "label_utils.binarize_label on it again."
-            ),
+            "context_rows": bool(context),
+            "note": note,
         },
         "distance_units": "meters, raw, never normalized. Fold train stats belong in the trainer.",
         "block_ids": block_ids,
@@ -395,7 +446,7 @@ def write_manifest(out_dir, source_parquet_path, files, file_meta, arrays, stats
 
 
 def verify(out_dir, source_parquet_path, files, offsets, arrays, manifest, emb,
-           population_stats_path=POPULATION_STATS_PATH, dist_col=DIST_COL):
+           population_stats_path=POPULATION_STATS_PATH, dist_col=DIST_COL, context=False):
     """
     Step 4. All four checks. Checks 1 and 2 assert against population_stats.json
     rather than literals, because that file was produced by an independent scan of
@@ -409,11 +460,16 @@ def verify(out_dir, source_parquet_path, files, offsets, arrays, manifest, emb,
     failures = []
 
     # 1. Class counts after binarizing.
-    counts = np.bincount(np.asarray(label), minlength=2)
-    n_neg, n_pos = int(counts[0]), int(counts[1])
-    print(f"check 1  negatives {n_neg:,}  positives {n_pos:,}  max {int(label.max())}")
-    if len(counts) != 2 or int(label.max()) > 1:
-        failures.append("label.npy holds a value above 1, so a label 2 survived binarizing")
+    counts = np.bincount(np.asarray(label), minlength=CONTEXT_LABEL + 1)
+    n_neg, n_pos, n_ctx = int(counts[0]), int(counts[1]), int(counts[CONTEXT_LABEL])
+    print(f"check 1  negatives {n_neg:,}  positives {n_pos:,}  context {n_ctx:,}  "
+          f"max {int(label.max())}")
+    if len(counts) != CONTEXT_LABEL + 1 or counts[2]:
+        failures.append("label.npy holds a 2 or a value above 3, so a label 2 survived binarizing")
+    if not context and n_ctx:
+        failures.append(f"{n_ctx:,} context rows in an artifact built without --with-context")
+    if context and n_ctx != pop.get("total_context", 0):
+        failures.append(f"{n_ctx:,} context rows against population_stats {pop.get('total_context', 0):,}")
     if n_pos != pop["total_positive"] or n_neg != pop["total_negative"]:
         # 58,878,170 negatives means the label 2 rows got dropped instead of folded
         # in; 389,161 positives means the binarize used != 0 instead of == 1.
@@ -421,8 +477,8 @@ def verify(out_dir, source_parquet_path, files, offsets, arrays, manifest, emb,
             f"class counts {n_neg:,}/{n_pos:,} do not match population_stats "
             f"{pop['total_negative']:,}/{pop['total_positive']:,}"
         )
-    if n_neg + n_pos != pop["total_rows"]:
-        failures.append(f"{n_neg + n_pos:,} rows against population_stats {pop['total_rows']:,}")
+    if n_neg + n_pos + n_ctx != pop["total_rows"]:
+        failures.append(f"{n_neg + n_pos + n_ctx:,} rows against population_stats {pop['total_rows']:,}")
 
     # 2. Per block row counts against the independent record. Strongest check here:
     # matching all 1,727 means both the within file ordering and the per file
@@ -470,7 +526,7 @@ def verify(out_dir, source_parquet_path, files, offsets, arrays, manifest, emb,
         perm = np.argsort(bid, kind="stable")
         exp_code = np.array([code_of_block[b] for b in bid[perm]], dtype=np.int16)
         exp_dist = table.column(dist_col).to_numpy(zero_copy_only=False)[perm]
-        exp_label = binarize_label(table.column(LABEL_COL).to_numpy(zero_copy_only=False)[perm])
+        exp_label = target_label(table.column(LABEL_COL).to_numpy(zero_copy_only=False)[perm], context)
         exp_rowcol = np.stack(
             [table.column(c).to_numpy(zero_copy_only=False)[perm] for c in ROWCOL_COLS], axis=1
         )
@@ -538,6 +594,12 @@ def main():
              "the 2022_2024 source",
     )
     ap.add_argument(
+        "--with-context",
+        action="store_true",
+        help="the source has label 3 context rows (alphaearth_all_joined_2019_2024). "
+             "Keeps them as 3 in label.npy and writes lc_2019.npy",
+    )
+    ap.add_argument(
         "--years",
         default="2017_2019",
         choices=sorted(YEAR_SETS),
@@ -577,26 +639,33 @@ def main():
                 f"the arrays were built with dist.npy from {manifest['dist_column']}, "
                 f"not {args.dist_col}"
             )
+        context = manifest["label_semantics"].get("context_rows", False)
+        if context != args.with_context:
+            raise AssertionError(f"the arrays were built with context rows {context}, "
+                                 f"--with-context says {args.with_context}")
         arrays = open_arrays(
             args.out_dir, int(offsets[-1]), len(emb), mode="r",
             write_label_raw=manifest["label_semantics"]["label_raw_written"],
+            context=context,
         )
     else:
         write_label_raw = not args.skip_label_raw
+        context = args.with_context
         arrays, stats, block_ids = convert(
-            files, offsets, args.out_dir, emb, write_label_raw, args.dist_col
+            files, offsets, args.out_dir, emb, write_label_raw, args.dist_col, context
         )
 
         starts, counts = block_spans(arrays["block_code"], len(block_ids))
         manifest = write_manifest(
             args.out_dir, args.source, files, file_meta, arrays, stats,
-            block_ids, starts, counts, write_label_raw, emb, args.dist_col,
+            block_ids, starts, counts, write_label_raw, emb, args.dist_col, context,
         )
 
         raw = stats["raw_class_counts"]
         print(
             f"\nraw label counts  0 remained wetland {raw[0]:,}  "
             f"1 converted to developed {raw[1]:,}  2 converted to other {raw[2]:,}"
+            + (f"  3 context {raw[3]:,}" if context else "")
         )
         print(
             f"values not finite  emb rows {stats['n_nonfinite_emb']:,}  "
@@ -609,7 +678,7 @@ def main():
         print(f"wrote {len(arrays)} arrays plus manifest.json in {stats['convert_seconds'] / 60:.1f} min\n")
 
     failures = verify(args.out_dir, args.source, files, offsets, arrays, manifest, emb,
-                      args.population_stats, manifest["dist_column"])
+                      args.population_stats, manifest["dist_column"], context)
     if failures:
         print("\nVERIFICATION FAILED, do not train on these arrays:")
         for f in failures:

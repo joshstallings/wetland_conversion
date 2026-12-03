@@ -802,3 +802,199 @@ class CellMultiLayerPerceptronLogShare(_LogShareSteps, pl.LightningModule):
 
     def configure_optimizers(self):
         return AdamW(self.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+
+
+# Vision Transformer over cells
+#
+# Everything for the ViT classifier sits below this line. The data side is
+# datasets.CellImageDataModule (built off datasets.load_cell_pixels), predictions
+# go through reporting.get_image_predictions, and vit_classify.py trains it.
+#
+# The image is one cell: img_px by img_px 30 m pixels, 10 by 10 at 300 m and
+# 100 by 100 at 3 km. Each
+# pixel carries 194 channels: the 192 embedding values (64 dims for each of 2017,
+# 2018 and 2019), its z scored log1p distance to 2019 developed, and a wetland
+# flag that is 1 wherever a 2019 wetland pixel sits. Positions with no wetland
+# pixel, and positions outside a partial cell's footprint, are all zeros since
+# the arrays only hold wetland pixels.
+#
+# Path through the model:
+#   packed pixels, scattered into a (B, img_px, img_px, 194) image
+#   patchify: cut into (img_px / patch_px)**2 squares of patch_px by patch_px
+#       pixels and flatten each, (B, n_patches, patch_px**2 * 194)
+#   linear projection of each flattened patch to dim
+#   prepend a learned [CLS] token, add a learned positional embedding
+#   depth encoder blocks, each: x + MHA(LN(x)), then x + MLP(LN(x))
+#   LN on the [CLS] output, concat the 3 cell scalars, MLP head to one logit
+#
+# patch_px 1 makes every pixel its own token, 100 tokens at 300 m. Then the
+# "flatten" is a no op and the projection is a shared Linear(194, dim) applied to
+# each pixel. patch_px 2 or 5 also divide 10 and work unchanged. At 3 km the
+# default is patch_px 10: 100 tokens again, each a flattened 300 m square of
+# 100 pixels times 194 channels, 19,400 values, through Linear(19400, dim).
+
+
+class ViTEncoderBlock(nn.Module):
+    """
+    One pre norm transformer encoder block. LayerNorm goes before attention and
+    before the MLP, not after the residual add as in the original transformer:
+    that keeps the residual path an identity from input to output, which is what
+    lets ViTs train without a long warmup.
+
+    pad_mask is (B, n_tokens), True where a token is empty and should not be
+    attended to. Empty tokens still get updated (their queries run), but no other
+    token reads from them, so they never reach [CLS].
+    """
+
+    def __init__(self, dim, n_heads, mlp_ratio=4, dropout=0.1):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, n_heads, dropout=dropout, batch_first=True)
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, mlp_ratio * dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_ratio * dim, dim),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x, pad_mask):
+        h = self.norm1(x)
+        h, _ = self.attn(h, h, h, key_padding_mask=pad_mask, need_weights=False)
+        x = x + h
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class CellVisionTransformerClassifier(pl.LightningModule):
+    """
+    Stage one hurdle classifier as a ViT: does a cell see any 2019 wetland
+    developed by 2024, from the cell's own pixels laid out on their grid. Same
+    label, folds, cell scalars and loss as CellMultiLayerPerceptronClassifier, so
+    the gap between the two is what keeping the pixels and their layout buys over
+    collapsing a cell to its mean and std.
+
+    Batches are the 6 tuples datasets.CellImageDataModule yields: emb (N, 192)
+    float16 and dist (N,) per wetland pixel, slot (N,) each pixel's index into
+    the flat (B * img_px**2) image, scalars (B, 3), y (B,) the share, n_wetland
+    (B,). y is binarized as y > 0, n_wetland is ignored, same as the other
+    classifiers.
+
+    Patches with no wetland pixel at all are masked out of attention. Without the
+    mask, a cell with 3 wetland pixels would have [CLS] attending mostly over 97
+    identical zero tokens. [CLS] itself is never masked, so no row of the
+    attention is ever all masked, which would give NaN.
+    """
+
+    def __init__(self, emb_dim=64, n_years=3, n_scalars=3, img_px=10, patch_px=1, dim=128,
+                 depth=4, n_heads=4, mlp_ratio=4, dropout=0.1, lr=3e-4, weight_decay=0.05,
+                 gamma=2.0, alpha=None, pos_weight=None):
+        super().__init__()
+        if img_px % patch_px:
+            raise ValueError(f"patch_px {patch_px} does not divide img_px {img_px}")
+        self.save_hyperparameters()
+        self.lr = lr
+        self.weight_decay = weight_decay
+
+        # Embedding years, then dist, then the wetland flag.
+        self.n_channels = n_years * emb_dim + 2
+        self.n_patches = (img_px // patch_px) ** 2
+        patch_dim = patch_px * patch_px * self.n_channels
+
+        self.patch_embed = nn.Linear(patch_dim, dim)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
+        # One learned vector per token position, [CLS] included. Nothing tells the
+        # model the tokens sit on a grid; it has to learn that from these.
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches + 1, dim))
+        # Small init as in the ViT paper. Zeros would leave every position
+        # identical until the gradient breaks the tie.
+        nn.init.trunc_normal_(self.cls_token, std=0.02)
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        self.pos_drop = nn.Dropout(dropout)
+
+        self.blocks = nn.ModuleList(
+            [ViTEncoderBlock(dim, n_heads, mlp_ratio, dropout) for _ in range(depth)]
+        )
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Sequential(
+            nn.Linear(dim + n_scalars, 64),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 1),
+        )
+
+        self.loss_fn = binary_loss(gamma, alpha, pos_weight)
+
+        self.val_auprc = BinaryAveragePrecision()
+        self.val_pos_rate = MeanMetric()
+
+    def _image(self, emb, dist, slot, batch_size):
+        """Packed pixels to a dense (B, img_px, img_px, n_channels) image."""
+        img_px = self.hparams.img_px
+        expected = self.hparams.n_years * self.hparams.emb_dim
+        if emb.shape[1] != expected:
+            raise ValueError(f"emb has {emb.shape[1]} columns, expected n_years times emb_dim = {expected}")
+        wetland = torch.ones_like(dist).unsqueeze(1)
+        pix = torch.cat([emb.float(), dist.float().unsqueeze(1), wetland], dim=1)
+        img = pix.new_zeros(batch_size * img_px * img_px, self.n_channels)
+        img[slot] = pix
+        return img.view(batch_size, img_px, img_px, self.n_channels)
+
+    def _patchify(self, img):
+        """
+        (B, H, W, C) to (B, n_patches, patch_px * patch_px * C), patches in row
+        major order over the grid, each flattened row major within itself. Also
+        returns (B, n_patches) True where a patch holds no wetland pixel, read off
+        the wetland flag, the last channel.
+        """
+        b, h, w, c = img.shape
+        p = self.hparams.patch_px
+        g = h // p
+        patches = (img.view(b, g, p, g, p, c)
+                   .permute(0, 1, 3, 2, 4, 5)
+                   .reshape(b, g * g, p * p * c))
+        empty = img[..., -1].view(b, g, p, g, p).sum(dim=(2, 4)).reshape(b, g * g) == 0
+        return patches, empty
+
+    def logits(self, emb, dist, slot, scalars):
+        b = scalars.shape[0]
+        patches, empty = self._patchify(self._image(emb, dist, slot, b))
+
+        x = self.patch_embed(patches)
+        x = torch.cat([self.cls_token.expand(b, -1, -1), x], dim=1)
+        x = self.pos_drop(x + self.pos_embed)
+
+        pad_mask = torch.cat([empty.new_zeros(b, 1), empty], dim=1)
+        for block in self.blocks:
+            x = block(x, pad_mask)
+
+        cls_out = self.norm(x[:, 0])
+        return self.head(torch.cat([scalars, cls_out], dim=1)).squeeze(1)
+
+    def forward(self, emb, dist, slot, scalars):
+        return torch.sigmoid(self.logits(emb, dist, slot, scalars))
+
+    def training_step(self, batch, batch_idx):
+        emb, dist, slot, scalars, y, _ = batch
+        any_dev = (y > 0).float()
+        loss = self.loss_fn(self.logits(emb, dist, slot, scalars), any_dev)
+        self.log("train_loss", loss, on_step=False, on_epoch=True, batch_size=y.numel())
+        return loss
+
+    def validation_step(self, batch, batch_idx):
+        emb, dist, slot, scalars, y, _ = batch
+        any_dev = (y > 0).float()
+        logits = self.logits(emb, dist, slot, scalars)
+        loss = self.loss_fn(logits, any_dev)
+
+        self.val_auprc(torch.sigmoid(logits), any_dev.int())
+        self.val_pos_rate(any_dev)
+
+        n = y.numel()
+        self.log("val_loss", loss, on_epoch=True, prog_bar=True, batch_size=n)
+        self.log("val_auprc", self.val_auprc, on_epoch=True, prog_bar=True)
+        self.log("val_pos_rate", self.val_pos_rate, on_epoch=True)
+
+    def configure_optimizers(self):
+        return AdamW(self.parameters(), lr=self.lr, weight_decay=self.weight_decay)
